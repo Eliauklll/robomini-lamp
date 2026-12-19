@@ -18,6 +18,7 @@ struct Light {
 };
 struct Board {
     int x, y, radius, count, color;
+    std::vector<Light> lights;
     const char* name() const { return count == 4 ? "Pending" : "Activated"; }
 };
 
@@ -102,6 +103,7 @@ inline std::vector<Board> detect(const Frame& f) {
             if (!darkPlate(f,x,y,d)) continue;
             int plus=0, minus=0;
             bool unclear=false;
+           std::vector<Light> extra;
             for (std::size_t k=0; k<lights.size(); ++k) {
                 if (k==i || k==j) continue;
                 const auto& c=lights[k];
@@ -109,17 +111,28 @@ inline std::vector<Board> detect(const Frame& f) {
                 if (u*u+v*v>1.27*1.27*d*d || c.area<0.10*std::min(a.area,b.area)) continue;
                 if (c.color!=a.color || c.area<0.32*std::min(a.area,b.area) ||
                     c.area>2.5*std::max(a.area,b.area)) { unclear=true; break; }
-                if (std::hypot(u+dy*0.5,v-dx*0.5)<0.21*d) ++plus;
-                else if (std::hypot(u-dy*0.5,v+dx*0.5)<0.21*d) ++minus;
-                else { unclear=true; break; }
+                if (std::hypot(u+dy*0.5,v-dx*0.5)<0.21*d) {
+                    ++plus;
+                    extra.push_back(c);
+                } else if (std::hypot(u-dy*0.5,v+dx*0.5)<0.21*d) {
+                    ++minus;
+                    extra.push_back(c);
+                } else {
+                    unclear=true;
+                    break;
+                }
             }
             if (unclear || plus!=minus || plus>1) continue;
             const int count=2+plus+minus;
+            std::vector<Light> members;
+            members.push_back(a);
+            members.push_back(b);
+            members.insert(members.end(), extra.begin(), extra.end());
             bool duplicate=false;
             for (const auto& old: out)
                 if (std::hypot(old.x-x,old.y-y)<0.60*d) duplicate=true;
             if (!duplicate) out.push_back({int(std::lround(x)),int(std::lround(y)),
-                                           int(std::ceil(1.11*d)),count,a.color});
+                                           int(std::ceil(1.11*d)),count,a.color,members});
         }
     }
     return out;
