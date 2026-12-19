@@ -1,8 +1,10 @@
-// 第三题：从仿真相机识别待激活靶，解算靶的位姿，并发布云台瞄准角度。
+// 第三/四题：从仿真相机识别待激活靶，解算靶的位姿，并计算云台瞄准角度。
 //
 // 程序只依赖相机图像、相机内参和云台反馈，不读取 /rune/state。
-// 默认 command_mode=1（只控制云台、不开火），确认无误后可改成 2 做击打测试。
+// 已加入重力弹道补偿；默认 command_mode=1（只控制云台、不开火），
+// 确认瞄准无误后可改成 2 做击打测试。
 
+#include "ballistic.hpp"
 #include "lamp.hpp"
 
 #include <opencv2/calib3d.hpp>
@@ -61,6 +63,23 @@ public:
         target_light_radius_ = declare_parameter<double>("target_light_radius", 0.0475);
         camera_offset_forward_ = declare_parameter<double>("camera_offset_forward", 0.036);
         camera_offset_up_ = declare_parameter<double>("camera_offset_up", 0.075);
+        muzzle_offset_forward_ = declare_parameter<double>("muzzle_offset_forward", 0.095);
+        default_bullet_speed_ = declare_parameter<double>("default_bullet_speed", 12.0);
+        gravity_ = declare_parameter<double>("gravity", 9.81);
+        bullet_speed_ = default_bullet_speed_;
+        if (!(gravity_ >= 0.0) || !std::isfinite(gravity_)) {
+            throw std::runtime_error("gravity must be a finite non-negative value");
+        }
+        if (!(default_bullet_speed_ > 0.0) || !std::isfinite(default_bullet_speed_)) {
+            throw std::runtime_error("default_bullet_speed must be positive");
+        }
+        // 失去目标时回到“能看到整圈靶”的搜索姿态，避免云台停在高处看不到低处的待激活靶。
+        search_enabled_ = declare_parameter<bool>("search_enabled", true);
+        search_yaw_ = declare_parameter<double>("search_yaw", 0.0);
+        search_pitch_ = declare_parameter<double>("search_pitch", 0.22);
+        if (!std::isfinite(search_yaw_) || !std::isfinite(search_pitch_)) {
+            throw std::runtime_error("search_yaw/search_pitch must be finite");
+        }
         max_reprojection_error_ = declare_parameter<double>("max_reprojection_error", 5.0);
         target_timeout_sec_ = declare_parameter<double>("target_timeout_sec", 2.0);
         yaw_limit_ = declare_parameter<double>("yaw_limit", 1.5707963267948966);
@@ -124,6 +143,9 @@ private:
         std::lock_guard<std::mutex> lock(mutex_);
         gimbal_yaw_ = msg->yaw;
         gimbal_pitch_ = msg->pitch;
+        if (msg->bullet_speed > 0.0 && std::isfinite(msg->bullet_speed)) {
+            bullet_speed_ = msg->bullet_speed;
+        }
         have_gimbal_ = true;
     }
 
@@ -167,6 +189,7 @@ private:
         cv::Mat K, D;
         double current_yaw = 0.0;
         double current_pitch = 0.0;
+        double current_bullet_speed = default_bullet_speed_;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (!have_camera_info_ || !have_gimbal_) {
@@ -177,6 +200,7 @@ private:
             D = camera_d_.clone();
             current_yaw = gimbal_yaw_;
             current_pitch = gimbal_pitch_;
+            current_bullet_speed = bullet_speed_;
         }
 
         // 四个灯心按围绕中心的极角排序，作为 PnP 的图像点。
@@ -247,17 +271,28 @@ private:
             camera_offset_forward_ + tz,
             camera_offset_up_ - ty);
 
+        // pitch_link 的原点在俯仰关节处，枪口相对它向前 0.095 m。
+        // 弹道补偿必须从炮口出发，所以把目标向量平移到炮口。
+        const cv::Vec3d p_from_muzzle(
+            p_pitch[0],
+            p_pitch[1] - muzzle_offset_forward_,
+            p_pitch[2]);
+
         // 当前 pitch_link 相对 yaw_link 的俯仰为 current_pitch。
-        // 将目标向量转到 yaw_link 坐标后，求绝对 yaw / pitch。
+        // 将炮口到目标的向量转到 yaw_link 坐标，求绝对 yaw 和弹道 pitch。
         const double cp = std::cos(current_pitch);
         const double sp = std::sin(current_pitch);
         const cv::Vec3d p_yaw(
-            p_pitch[0],
-            cp * p_pitch[1] - sp * p_pitch[2],
-            sp * p_pitch[1] + cp * p_pitch[2]);
+            p_from_muzzle[0],
+            cp * p_from_muzzle[1] - sp * p_from_muzzle[2],
+            sp * p_from_muzzle[1] + cp * p_from_muzzle[2]);
 
+        const double horizontal = std::hypot(p_yaw[0], p_yaw[1]);
+        const double line_of_sight_pitch = std::atan2(p_yaw[2], horizontal);
         double goal_yaw = current_yaw + std::atan2(-p_yaw[0], p_yaw[1]);
-        double goal_pitch = std::atan2(p_yaw[2], std::hypot(p_yaw[0], p_yaw[1]));
+        double goal_pitch = lamp::solveBallisticPitch(
+            horizontal, p_yaw[2], current_bullet_speed, gravity_,
+            pitch_min_, pitch_max_);
 
         const double clamped_yaw = std::clamp(goal_yaw, -yaw_limit_, yaw_limit_);
         const double clamped_pitch = std::clamp(goal_pitch, pitch_min_, pitch_max_);
@@ -279,10 +314,12 @@ private:
         RCLCPP_INFO_THROTTLE(
             get_logger(), *get_clock(), 1000,
             "Pending target: t_cam=(%.3f, %.3f, %.3f) m, rvec=(%.3f, %.3f, %.3f), "
-            "reproj=%.2f px; yaw %.3f -> %.3f, pitch %.3f -> %.3f",
+            "reproj=%.2f px; yaw %.3f -> %.3f, pitch %.3f -> %.3f "
+            "(LOS %.3f, ballistic %.3f, v=%.2f m/s)",
             tx, ty, tz,
             rvec.at<double>(0), rvec.at<double>(1), rvec.at<double>(2),
-            reprojection, current_yaw, clamped_yaw, current_pitch, clamped_pitch);
+            reprojection, current_yaw, clamped_yaw, current_pitch, clamped_pitch,
+            line_of_sight_pitch, goal_pitch, current_bullet_speed);
     }
 
     void onTimer() {
@@ -305,8 +342,13 @@ private:
         if (valid) {
             publishCommand(command_mode_, yaw, pitch);
             sent_control_ = true;
+        } else if (search_enabled_ && command_mode_ != 0) {
+            // 看不到待激活靶时，回到能覆盖整圈靶的中央视角。
+            // 这里只发 mode=1，不开火，避免无意射击。
+            publishCommand(1, search_yaw_, search_pitch_);
+            sent_control_ = true;
         } else if (sent_control_) {
-            // 目标丢失后只发一次 mode=0，让发射架回到空闲。
+            // 搜索关闭时才回空闲。
             publishCommand(0, 0.0, 0.0);
             sent_control_ = false;
         }
@@ -327,6 +369,12 @@ private:
     double target_light_radius_{0.0475};
     double camera_offset_forward_{0.036};
     double camera_offset_up_{0.075};
+    double muzzle_offset_forward_{0.095};
+    double default_bullet_speed_{12.0};
+    double gravity_{9.81};
+    bool search_enabled_{true};
+    double search_yaw_{0.0};
+    double search_pitch_{0.22};
     double max_reprojection_error_{5.0};
     double target_timeout_sec_{2.0};
     double yaw_limit_{1.5707963267948966};
@@ -342,6 +390,7 @@ private:
     bool have_gimbal_{false};
     double gimbal_yaw_{0.0};
     double gimbal_pitch_{0.0};
+    double bullet_speed_{12.0};
     double goal_yaw_{0.0};
     double goal_pitch_{0.0};
     bool target_valid_{false};
