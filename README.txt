@@ -1,4 +1,4 @@
-﻿RoboMiniLamp  |  机甲杯第一题  |  C++17 · OpenCV · ROS 2 Jazzy
+﻿RoboMiniLamp  |  机甲杯  |  C++17 · OpenCV · ROS 2 Jazzy
 
 当前目标
 在仿真相机画面里自动标注待激活和已激活两种灯效。程序只订阅 /camera/image_raw，
